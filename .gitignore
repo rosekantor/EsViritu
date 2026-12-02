@@ -104,3 +104,6 @@ coverage.xml
 
 # Sphinx documentation
 docs/_build/
+
+# local test data (large BAMs)
+test_data/

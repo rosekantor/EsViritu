@@ -1,0 +1,450 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Read tracing network</title>
+<style>
+  :root {
+    --bg:#ffffff; --panel:#f5f6f8; --text:#1d2330; --muted:#5d6678; --line:#d5d9e2;
+    --accent:#2f5fd0; --flow-dropped:#c0392b; --flow-added:#1e8e5a; --flow-forced:#d9822b;
+    --flow-other:#7b4fc9; --flow-kept:#1d8f9a; --collapse:#8a93a6; --share:#c3c8d3; --node-border:#1d2330;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:not([data-theme="light"]) {
+      --bg:#14171d; --panel:#1d222b; --text:#e6e9ef; --muted:#9aa3b5; --line:#2c3340;
+      --accent:#6e9bff; --flow-dropped:#ef6f61; --flow-added:#4cc88b; --flow-forced:#f0a050;
+      --flow-other:#a58af0; --flow-kept:#4cc3cf; --collapse:#7a8499; --share:#3a4252; --node-border:#e6e9ef;
+    }
+  }
+  * { box-sizing:border-box; }
+  html,body { height:100%; margin:0; }
+  body { background:var(--bg); color:var(--text); font:14px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;
+         display:flex; flex-direction:column; }
+  header { padding:10px 16px; border-bottom:1px solid var(--line); display:flex; gap:16px; align-items:baseline; flex-wrap:wrap; }
+  header h1 { font-size:16px; margin:0; font-weight:600; }
+  header .sample { color:var(--muted); font-size:13px; }
+  nav { display:flex; gap:4px; margin-left:auto; }
+  nav button { background:var(--panel); color:var(--text); border:1px solid var(--line); padding:6px 12px; border-radius:6px; cursor:pointer; font:inherit; }
+  nav button[aria-selected="true"] { background:var(--accent); color:#fff; border-color:var(--accent); }
+  main { flex:1; display:flex; min-height:0; }
+  aside { width:300px; flex:none; border-right:1px solid var(--line); background:var(--panel); padding:12px 14px; overflow:auto; }
+  aside h2 { font-size:12px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:16px 0 6px; font-weight:600; }
+  aside h2:first-child { margin-top:0; }
+  label.row { display:flex; align-items:center; gap:8px; margin:3px 0; cursor:pointer; }
+  select, input[type=search] { width:100%; background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 8px; font:inherit; }
+  input[type=range] { width:100%; }
+  .swatch { width:22px; height:0; border-top:3px solid; flex:none; }
+  .swatch.dashed { border-top-style:dashed; } .swatch.dotted { border-top-style:dotted; }
+  .legend-item { display:flex; align-items:center; gap:8px; font-size:12.5px; margin:2px 0; }
+  .legend-item svg { flex:none; }
+  .legend-item { align-items:flex-start; }
+  .dot { width:11px; height:11px; border-radius:50%; flex:none; }
+  #stats { color:var(--muted); font-size:12.5px; }
+  #canvas-wrap { flex:1; position:relative; min-width:0; }
+  #cy { position:absolute; inset:0; }
+  #tip { position:absolute; pointer-events:none; background:var(--panel); border:1px solid var(--line); border-radius:6px;
+         padding:6px 8px; font-size:12.5px; display:none; max-width:320px; z-index:5; box-shadow:0 2px 8px rgba(0,0,0,.2); }
+  #detail { position:absolute; right:12px; top:12px; width:330px; max-height:calc(100% - 24px); overflow:auto; background:var(--panel);
+            border:1px solid var(--line); border-radius:8px; padding:10px 12px; font-size:12.5px; display:none; z-index:4; }
+  #detail h3 { margin:0 0 6px; font-size:14px; word-break:break-all; }
+  #detail table { border-collapse:collapse; width:100%; }
+  #detail td { padding:1px 4px 1px 0; vertical-align:top; } #detail td:first-child { color:var(--muted); white-space:nowrap; }
+  #detail .close { float:right; cursor:pointer; color:var(--muted); background:none; border:none; font-size:16px; }
+  button.act { background:var(--bg); color:var(--text); border:1px solid var(--line); border-radius:6px; padding:5px 10px; cursor:pointer; font:inherit; margin-top:6px; }
+  .note { color:var(--muted); font-size:12px; margin-top:8px; }
+  @media (max-width:760px) { main { flex-direction:column; } aside { width:100%; max-height:40%; border-right:none; border-bottom:1px solid var(--line);} #detail{width:calc(100% - 24px);} }
+</style>
+</head>
+<body>
+<header>
+  <h1>Read tracing network</h1>
+  <span class="sample">__SAMPLE__</span>
+  <nav id="tabs" role="tablist"></nav>
+</header>
+<main>
+  <aside>
+    <h2>Graph</h2>
+    <div id="stats"></div>
+    <div class="note" id="gdesc"></div>
+
+    <h2>Colour nodes by</h2>
+    <select id="colorBy"></select>
+    <div id="legend" style="margin-top:8px"></div>
+
+    <h2>Size nodes by</h2>
+    <select id="sizeBy">
+      <option value="flow">reads moved (in + out)</option>
+      <option value="initial">initial reads</option>
+      <option value="final">final reads</option>
+      <option value="dropped">reads dropped</option>
+      <option value="none">uniform</option>
+    </select>
+
+    <h2>Edges</h2>
+    <div id="edgeToggles"></div>
+    <label class="row" style="margin-top:8px">Min reads on flow edges: <b id="minVal">1</b></label>
+    <input type="range" id="minReads" min="1" max="100" value="1">
+
+    <h2>Nodes</h2>
+    <label class="row"><input type="checkbox" id="showContext" checked> show context nodes (exemplars)</label>
+    <label class="row"><input type="checkbox" id="showPseudo" checked> show LOST / ADDED node</label>
+    <label class="row"><input type="checkbox" id="hideIso" checked> hide nodes with no visible edges</label>
+    <label class="row"><input type="checkbox" id="haloDrop" checked> red halo = reads dropped (wider = more)</label>
+    <label class="row">Labels
+      <select id="labelBy" style="width:auto;margin-left:auto">
+        <option value="none">none</option><option value="assembly">assembly</option>
+        <option value="species" selected>species</option><option value="genus">genus</option>
+      </select>
+    </label>
+
+    <h2>Search</h2>
+    <input type="search" id="search" placeholder="assembly, species, genus…">
+    <button class="act" id="relayout">Re-run layout</button>
+    <button class="act" id="fit">Fit view</button>
+
+    <h2>Node key</h2>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><rect x="3" y="3" width="14" height="14" rx="4" fill="var(--muted)" stroke="var(--node-border)" stroke-width="1.5"/></svg><span><b>Rounded square</b>: in the final reference set (a round-2 exemplar)</span></div>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="var(--muted)" stroke="var(--node-border)" stroke-width="1.5"/></svg><span><b>Circle</b>: not in the final set (collapsed into an exemplar in round 1 or 2, or a round-1 exemplar that was not kept)</span></div>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><path d="M10 2 L18 10 L10 18 L2 10 Z" fill="var(--muted)" stroke="var(--node-border)" stroke-width="1.5"/></svg><span><b>Diamond</b>: LOST / ADDED pseudo-node (where dropped reads go, where added reads come from)</span></div>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--node-border)" stroke-width="1.5"/></svg><span><b>Solid outline</b>: endpoint, reads of this graph's type moved out of or into this assembly</span></div>
+    <div class="legend-item" id="key-context"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--node-border)" stroke-width="2" stroke-dasharray="3 2.5"/></svg><span><b>Dashed outline</b>: context only, shown because endpoints collapsed into it; no reads of this type moved</span></div>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="9" fill="var(--flow-dropped)" fill-opacity=".45"/><circle cx="10" cy="10" r="5" fill="var(--muted)" stroke="var(--node-border)" stroke-width="1.2"/></svg><span><b>Red halo</b>: reads whose initial best was this assembly and were dropped (wider = more)</span></div>
+    <div class="legend-item"><svg width="20" height="20" viewBox="0 0 20 20"><circle cx="10" cy="10" r="7" fill="none" stroke="var(--accent)" stroke-width="4"/></svg><span><b>Thick blue outline</b>: search match or selected node</span></div>
+    <div class="note">Fill colour follows "Colour nodes by" (grey = other groups). Size follows "Size nodes by". Edges point from a read's initial best assembly to its final best (flow), or from a collapsed assembly to the exemplar it joined (collapse).</div>
+  </aside>
+  <div id="canvas-wrap">
+    <div id="cy"></div>
+    <div id="tip"></div>
+    <div id="detail"></div>
+  </div>
+</main>
+
+<script src="https://cdnjs.cloudflare.com/ajax/libs/cytoscape/3.30.2/cytoscape.min.js"></script>
+<script>
+const DATA = __DATA__;
+
+const GRAPH_DESC = {
+  reassigned: "Reads whose best assembly changed between the initial and final mapping (forced = the initial best was collapsed; other = it survived).",
+  dropped: "Reads aligned in the initial mapping but absent from the final mapping. Each flow edge ends at LOST.",
+  added: "Reads absent from the initial mapping that align in the final mapping. Each flow edge starts at ADDED."
+};
+const PALETTE = ["#4e79a7","#f28e2b","#e15759","#76b7b2","#59a14f","#edc948","#b07aa1","#ff9da7","#9c755f","#17becf","#8c6bb1","#bab0ac"];
+const OTHER_COLOR = "#aeb4c0";
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+const EDGE_CLASSES = [
+  {key:"flow-dropped", label:"read flow: dropped", cssvar:"--flow-dropped", style:""},
+  {key:"flow-added",   label:"read flow: added", cssvar:"--flow-added", style:""},
+  {key:"flow-forced",  label:"read flow: reassigned, forced", cssvar:"--flow-forced", style:""},
+  {key:"flow-other",   label:"read flow: reassigned, other", cssvar:"--flow-other", style:""},
+  {key:"flow-kept",    label:"read flow: kept (followed the collapse to its exemplar)", cssvar:"--flow-kept", style:""},
+  {key:"collapse-round1", label:"collapse into exemplar, round 1", cssvar:"--collapse", style:"dashed"},
+  {key:"collapse-round2", label:"collapse into exemplar, round 2", cssvar:"--collapse", style:"dotted"},
+  {key:"share", label:"read sharing ≥ threshold (initial)", cssvar:"--share", style:""}
+];
+const DEFAULT_ON = new Set(["flow-dropped","flow-added","flow-forced","flow-other","flow-kept","collapse-round1","collapse-round2"]);
+const FAMILY_MODE = DATA.mode === "split";   // all nodes, split by a taxonomic rank
+
+function edgeClass(e) {
+  if (e.edge_type === "flow") {
+    const d = e.detail;
+    if (d.startsWith("dropped")) return "flow-dropped";
+    if (d.startsWith("added")) return "flow-added";
+    if (d.startsWith("kept")) return "flow-kept";
+    if (d.startsWith("reassigned_forced")) return "flow-forced";
+    return "flow-other";
+  }
+  if (e.edge_type === "collapse") return "collapse-" + e.detail;
+  return "share";
+}
+
+const state = { graph:null, cy:null, colorMap:{}, enabled:new Set(DEFAULT_ON), hits:null };
+const $ = id => document.getElementById(id);
+const fmt = n => Number(n).toLocaleString();
+
+/* ---------- tabs ---------- */
+const names = DATA.order || Object.keys(DATA.graphs);
+if (names.length > 5) {
+  // many graphs (split by a taxonomic rank): a dropdown, largest first
+  const sel = document.createElement("select");
+  sel.id = "graphSel"; sel.style.width = "auto"; sel.style.maxWidth = "320px";
+  names.forEach(g => {
+    const o = document.createElement("option"); o.value = g;
+    o.textContent = `${g} (${DATA.graphs[g].nodes.filter(n => n.role !== "pseudo").length} assemblies)`;
+    sel.appendChild(o);
+  });
+  sel.onchange = () => selectGraph(sel.value);
+  $("tabs").appendChild(sel);
+} else {
+  names.forEach(g => {
+    const b = document.createElement("button");
+    b.textContent = g[0].toUpperCase() + g.slice(1); b.dataset.g = g; b.setAttribute("role","tab");
+    b.onclick = () => selectGraph(g);
+    $("tabs").appendChild(b);
+  });
+}
+document.querySelector("header h1").textContent = DATA.title || "Read tracing network";
+
+/* colour-by options */
+[["frac_dropped","% of best reads dropped"],["family","family"],["order","order"],["genus","genus"],["species","species"],["status","cluster status"],["role","role"]]
+  .forEach(([v,l]) => { const o = document.createElement("option"); o.value=v; o.textContent=l; $("colorBy").appendChild(o); });
+$("colorBy").value = "family";
+
+EDGE_CLASSES.forEach(c => {
+  const l = document.createElement("label"); l.className = "row";
+  l.innerHTML = `<input type="checkbox" data-k="${c.key}"><span class="swatch ${c.style}" style="border-color:var(${c.cssvar})"></span><span>${c.label}</span>`;
+  $("edgeToggles").appendChild(l);
+});
+$("edgeToggles").addEventListener("change", e => {
+  const k = e.target.dataset.k; if (!k) return;
+  e.target.checked ? state.enabled.add(k) : state.enabled.delete(k);
+  applyFilters(true);
+});
+
+/* ---------- build graph ---------- */
+function selectGraph(name) {
+  state.graph = name;
+  document.querySelectorAll("#tabs button").forEach(b => b.setAttribute("aria-selected", b.dataset.g === name));
+  const g = DATA.graphs[name];
+  if ($("graphSel")) $("graphSel").value = name;
+  $("gdesc").textContent = g.desc || GRAPH_DESC[name] || "";
+  const flows = g.edges.filter(e => e.edge_type === "flow");
+  const maxN = Math.max(1, ...flows.map(e => e.n_reads));
+  $("minReads").max = maxN; $("minReads").value = 1; $("minVal").textContent = 1;
+  const present = new Set(g.edges.map(edgeClass));
+  document.querySelectorAll("#edgeToggles input").forEach(i => {
+    i.parentElement.style.display = present.has(i.dataset.k) ? "" : "none";
+    i.checked = state.enabled.has(i.dataset.k);
+  });
+  // dropped graph: every flow edge ends at LOST, which makes a hairball. Default to hiding
+  // the LOST hub (node size still shows reads lost) and keeping isolated nodes visible.
+  // Split-by-rank graphs hold every assembly, so keep isolated nodes, hide the LOST/ADDED hubs,
+  // size by initial reads, and only label small graphs.
+  const nReal = g.nodes.filter(n => n.role !== "pseudo").length;
+  const big = name === "dropped" || FAMILY_MODE;
+  $("showPseudo").checked = !big; $("hideIso").checked = !big;
+  $("labelBy").value = (name === "dropped" || (FAMILY_MODE && nReal > 80)) ? "none" : "species";
+  if (name === "dropped") $("sizeBy").value = "dropped";
+  else if (!FAMILY_MODE) $("sizeBy").value = "flow";
+  if (FAMILY_MODE) {
+    $("sizeBy").value = "initial";
+    // colour by the next finer rank, since every node in the graph shares the split rank
+    $("colorBy").value = {phylum:"order", order:"family", family:"genus"}[DATA.split_rank] || "genus";
+  }
+  // the key's "context" entry only applies when the graph has context nodes
+  $("key-context").style.display = g.nodes.some(n => n.role === "context") ? "" : "none";
+  const nodes = g.nodes.map(n => ({group:"nodes", data:{...n, label0:n.id}}));
+  const edges = g.edges.map((e,i) => ({group:"edges", data:{id:"e"+i, source:e.source, target:e.target,
+                 n:e.n_reads, w:e.weight, detail:e.detail, etype:e.edge_type, cls:edgeClass(e)}}));
+  if (state.cy) state.cy.destroy();
+  state.cy = cytoscape({
+    container:$("cy"), elements:[...nodes, ...edges], wheelSensitivity:0.25, minZoom:0.05, maxZoom:6,
+    style: buildStyle()
+  });
+  wireEvents();
+  recolor(); resize(); applyFilters(true);
+}
+
+function buildStyle() {
+  const s = [
+    {selector:"node", style:{
+      "background-color":"data(color)", "border-width":1.5, "border-color":css("--node-border"),
+      width:"data(size)", height:"data(size)", shape:"ellipse", label:"data(label)", "font-size":9,
+      color:css("--text"), "text-valign":"bottom", "text-margin-y":3, "text-opacity":0.95,
+      "text-outline-color":css("--bg"), "text-outline-width":2, "min-zoomed-font-size":7}},
+    {selector:'node[status = "exemplar_final"]', style:{shape:"round-rectangle"}},
+    {selector:'node[role = "pseudo"]', style:{shape:"diamond", "background-color":css("--muted"), "font-weight":700}},
+    {selector:'node[role = "context"]', style:{"border-style":"dashed", "border-width":2}},
+    {selector:"node.hit", style:{"border-width":4, "border-color":css("--accent"), "z-index":99}},
+    {selector:"node[halo > 0]", style:{"underlay-color":css("--flow-dropped"), "underlay-opacity":0.45,
+      "underlay-padding":"data(halo)", "underlay-shape":"ellipse"}},
+    {selector:"node.dim, edge.dim", style:{opacity:0.12}},
+    {selector:"node:selected", style:{"border-width":4, "border-color":css("--accent")}},
+    {selector:"edge", style:{
+      "curve-style":"bezier", "target-arrow-shape":"triangle", "arrow-scale":0.7, opacity:0.75,
+      width:"data(width)", "line-color":"data(color)", "target-arrow-color":"data(color)"}},
+    {selector:'edge[etype = "collapse"]', style:{"line-style":"dashed"}},
+    {selector:'edge[cls = "collapse-round2"]', style:{"line-style":"dotted"}},
+    {selector:'edge[etype = "share"]', style:{"target-arrow-shape":"none", opacity:0.5}},
+    {selector:"edge.sel", style:{opacity:1, "z-index":50}},
+    {selector:".hidden", style:{display:"none"}}
+  ];
+  return s;
+}
+
+function recolor() {
+  const cy = state.cy, by = $("colorBy").value, g = DATA.graphs[state.graph];
+  const counts = {};
+  const FRAC = by === "frac_dropped";   // continuous colour: share of the node's best reads that were dropped
+  const fracColor = f => {              // light grey-blue -> red
+    const a = [230,233,240], b = [192,57,43];
+    return "#" + a.map((x,i) => Math.round(x + (b[i]-x)*f).toString(16).padStart(2,"0")).join("");
+  };
+  if (!FRAC) g.nodes.forEach(n => { if (n.role !== "pseudo") { const v = n[by] || "unassigned"; counts[v] = (counts[v]||0) + 1; } });
+  const top = Object.entries(counts).sort((a,b) => b[1]-a[1]).slice(0, PALETTE.length - 1);
+  state.colorMap = {}; top.forEach(([k],i) => state.colorMap[k] = PALETTE[i]);
+  const other = Object.keys(counts).length - top.length;
+  const sz = $("sizeBy").value;
+  cy.batch(() => {
+    cy.nodes().forEach(n => {
+      const d = n.data();
+      d.color = d.role === "pseudo" ? css("--muted")
+        : FRAC ? fracColor(d.best_reads > 0 ? d.dropped_reads / d.best_reads : 0)
+        : (state.colorMap[d[by] || "unassigned"] || OTHER_COLOR);
+      let v = sz === "flow" ? d.flow_reads_in + d.flow_reads_out : sz === "initial" ? d.initial_reads
+            : sz === "final" ? d.final_reads : sz === "dropped" ? (d.dropped_reads || 0) : 0;
+      n.data("size", d.role === "pseudo" ? 34 : sz === "none" ? 18 : 10 + 7 * Math.log10(1 + v));
+      n.data("color", d.color);
+      // red halo behind the node: width grows with the number of dropped reads
+      n.data("halo", $("haloDrop").checked && d.dropped_reads > 0 ? 4 + 5 * Math.log10(1 + d.dropped_reads) : 0);
+    });
+    cy.edges().forEach(e => {
+      const k = e.data("cls"), c = EDGE_CLASSES.find(x => x.key === k);
+      e.data("color", css(c.cssvar));
+      e.data("width", e.data("etype") === "flow" ? 1 + 1.6 * Math.log10(1 + e.data("n")) : e.data("etype") === "collapse" ? 1.1 : 0.6);
+    });
+  });
+  setLabels();
+  const lg = $("legend"); lg.innerHTML = "";
+  if (FRAC) {
+    lg.innerHTML = `<div style="height:10px;border-radius:5px;background:linear-gradient(90deg,${fracColor(0)},${fracColor(1)})"></div>
+      <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--muted)"><span>0% dropped</span><span>100%</span></div>
+      <div class="note">Share of the reads whose initial best assembly was this one that were dropped.</div>`;
+  }
+  top.forEach(([k,n]) => lg.insertAdjacentHTML("beforeend",
+    `<div class="legend-item"><span class="dot" style="background:${state.colorMap[k]}"></span><span>${esc(k)} <span style="color:var(--muted)">(${n})</span></span></div>`));
+  if (other > 0) lg.insertAdjacentHTML("beforeend",
+    `<div class="legend-item"><span class="dot" style="background:${OTHER_COLOR}"></span><span>other (${other} groups)</span></div>`);
+}
+
+function setLabels() {
+  const by = $("labelBy").value, cy = state.cy;
+  cy.nodes().forEach(n => {
+    const d = n.data();
+    n.data("label", by === "none" ? "" : d.role === "pseudo" ? d.id : by === "assembly" ? d.id : (d[by] || d.id));
+  });
+}
+
+function applyFilters(relayout) {
+  const cy = state.cy, min = +$("minReads").value;
+  $("minVal").textContent = min;
+  const showCtx = $("showContext").checked, showPseudo = $("showPseudo").checked, hideIso = $("hideIso").checked;
+  cy.batch(() => {
+    cy.elements().removeClass("hidden");
+    cy.nodes().forEach(n => {
+      const r = n.data("role");
+      if ((r === "context" && !showCtx) || (r === "pseudo" && !showPseudo)) n.addClass("hidden");
+    });
+    cy.edges().forEach(e => {
+      const on = state.enabled.has(e.data("cls")) && (e.data("etype") !== "flow" || e.data("n") >= min);
+      if (!on || e.source().hasClass("hidden") || e.target().hasClass("hidden")) e.addClass("hidden");
+    });
+    if (hideIso) cy.nodes().forEach(n => {
+      if (!n.hasClass("hidden") && n.connectedEdges().not(".hidden").length === 0) n.addClass("hidden");
+    });
+  });
+  stats();
+  if (relayout) layout();
+}
+
+function stats() {
+  const cy = state.cy, vn = cy.nodes().not(".hidden"), ve = cy.edges().not(".hidden");
+  const flows = ve.filter(e => e.data("etype") === "flow");
+  const reads = flows.reduce((s,e) => s + e.data("n"), 0);
+  const dropped = vn.reduce((s, n) => s + (n.data("dropped_reads") || 0), 0);
+  $("stats").innerHTML = `${fmt(vn.length)} nodes, ${fmt(ve.length)} edges shown<br>${fmt(reads)} reads on visible flow edges` +
+    (dropped ? `<br>${fmt(dropped)} dropped reads on visible nodes (red halos)` : "");
+}
+
+function layout() {
+  const cy = state.cy;
+  const vis = cy.elements().not(".hidden").not('edge[etype = "share"]');
+  const n = cy.nodes().not(".hidden").length;
+  vis.layout({
+    name:"cose", animate:false, randomize:true, fit:true, padding:30,
+    nodeRepulsion: () => 9000 + n * 40, idealEdgeLength: () => 55, edgeElasticity: () => 80,
+    gravity:0.6, numIter: n > 400 ? 700 : 1500, componentSpacing:80, nodeOverlap:20
+  }).run();
+}
+
+/* ---------- interaction ---------- */
+function esc(s) { return String(s).replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c])); }
+function nodeSummary(d) {
+  if (d.role === "pseudo") {
+    return `<b>${esc(d.id)}</b><br>${fmt(d.id === "LOST" ? d.flow_reads_in : d.flow_reads_out)} reads ${d.id === "LOST" ? "dropped" : "added"}`;
+  }
+  const muted = t => `<span style="color:var(--muted)">${t}</span>`;
+  let h = `<b>${esc(d.id)}</b><br>${esc(d.species || "")}`;
+  if (d.subspecies) h += `<br>${muted("subspecies:")} ${esc(d.subspecies)}`;
+  if (d.genus) h += `<br>${muted(esc(d.family) + " › " + esc(d.genus))}`;
+  // reads with any alignment to this assembly (primary or not), before and after clustering
+  h += `<br>${muted("reads aligned:")} ${fmt(d.initial_reads)} initial → ${fmt(d.final_reads)} final`;
+  if (d.best_reads !== undefined) {
+    h += `<br>${muted("initial best for:")} ${fmt(d.best_reads)} reads` +
+         (d.dropped_reads ? `, ${fmt(d.dropped_reads)} dropped` : "");
+  }
+  return h;
+}
+function wireEvents() {
+  const cy = state.cy, tip = $("tip"), wrap = $("canvas-wrap");
+  cy.on("mouseover", "node", e => {
+    tip.innerHTML = nodeSummary(e.target.data()); tip.style.display = "block";
+  });
+  cy.on("mousemove", e => {
+    const r = wrap.getBoundingClientRect(), p = e.originalEvent;
+    tip.style.left = Math.min(p.clientX - r.left + 14, r.width - 330) + "px"; tip.style.top = (p.clientY - r.top + 14) + "px";
+  });
+  cy.on("mouseout", "node", () => tip.style.display = "none");
+  cy.on("tap", "node", e => showDetail(e.target));
+  cy.on("tap", e => { if (e.target === cy) { $("detail").style.display = "none"; cy.edges().removeClass("sel"); } });
+}
+
+function showDetail(n) {
+  const d = n.data(), cy = state.cy;
+  cy.edges().removeClass("sel"); n.connectedEdges().not(".hidden").addClass("sel");
+  const rows = [
+    ["status", d.status], ["role", d.role === "context" ? "context (exemplar the above collapsed into)" : d.role],
+    ["initial reads", fmt(d.initial_reads)], ["final reads", fmt(d.final_reads)],
+    ["reads moved out", fmt(d.flow_reads_out)], ["reads moved in", fmt(d.flow_reads_in)],
+    ...(d.stay_reads !== undefined ? [["reads kept on this assembly", fmt(d.stay_reads)]] : []),
+    ...(d.best_reads !== undefined ? [["reads with this as initial best", fmt(d.best_reads)], ["of which dropped", fmt(d.dropped_reads)]] : []),
+    ["round 1 exemplar", d.r1_exemplar], ["round 2 exemplar", d.r2_exemplar],
+    ...DATA.ranks.filter(r => d[r] !== undefined && r !== "subspecies").map(r => [r, d[r]]),
+    ["strain / name", d.subspecies]
+  ].filter(r => r[1] !== "" && r[1] !== undefined);
+  const flows = n.connectedEdges().filter(e => e.data("etype") === "flow").sort((a,b) => b.data("n") - a.data("n")).slice(0, 12);
+  let fl = flows.map(e => {
+    const out = e.source().id() === d.id, o = out ? e.target() : e.source();
+    return `<tr><td>${out ? "→" : "←"} ${fmt(e.data("n"))}</td><td>${esc(o.id())} <span style="color:var(--muted)">${esc(o.data("species") || "")}</span><br><span style="color:var(--muted)">${esc(e.data("detail"))}</span></td></tr>`;
+  }).join("");
+  $("detail").innerHTML = `<button class="close" onclick="this.parentElement.style.display='none'">×</button><h3>${esc(d.id)}</h3>
+    <table>${rows.map(r => `<tr><td>${esc(r[0])}</td><td>${esc(r[1])}</td></tr>`).join("")}</table>
+    ${fl ? `<h4 style="margin:10px 0 4px">Largest read flows</h4><table>${fl}</table>` : ""}`;
+  $("detail").style.display = "block";
+}
+
+function search() {
+  const q = $("search").value.trim().toLowerCase(), cy = state.cy;
+  cy.elements().removeClass("hit dim");
+  if (!q) return;
+  const hit = cy.nodes().filter(n => { const d = n.data(); return [d.id, d.species, d.genus, d.family, d.subspecies].some(v => v && String(v).toLowerCase().includes(q)); });
+  cy.elements().addClass("dim"); hit.removeClass("dim").addClass("hit"); hit.connectedEdges().removeClass("dim");
+  if (hit.length) cy.animate({fit:{eles:hit, padding:80}, duration:250});
+}
+
+function resize() { if (state.cy) { state.cy.resize(); state.cy.fit(undefined, 30); } }
+
+$("haloDrop").onchange = recolor;
+$("colorBy").onchange = recolor; $("sizeBy").onchange = recolor; $("labelBy").onchange = setLabels;
+$("minReads").oninput = () => applyFilters(false);
+$("minReads").onchange = () => applyFilters(true);
+["showContext","showPseudo","hideIso"].forEach(i => $(i).onchange = () => applyFilters(true));
+$("search").oninput = search;
+$("relayout").onclick = layout; $("fit").onclick = () => state.cy.fit(undefined, 30);
+window.addEventListener("resize", resize);
+
+selectGraph(names[0]);
+</script>
+</body>
+</html>
