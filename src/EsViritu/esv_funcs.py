@@ -388,6 +388,50 @@ def various_readstats(
     return yaml_readcount_path
 
 
+def promote_orphan_secondaries(records: list) -> int:
+    """
+    Give each read (R1 or R2) that kept at least one alignment a primary alignment.
+
+    minimap2 marks exactly one alignment of each read as primary, but
+    minimap2_f filters alignments one at a time and writes only those that
+    pass. If a read's primary alignment fails the filters and one of its
+    secondary alignments passes, the read is left with secondary alignments
+    only. Downstream steps skip secondary alignments (per-contig read counts,
+    coverage, read ANI and `samtools consensus`), so that read would not be
+    counted at all. Here, the best passing alignment of such a read (highest
+    AS, first on ties) is promoted to primary by clearing its secondary flag
+    and setting tp:A:P.
+
+    Args:
+        records: the passing alignment records of ONE read pair (R1 and R2) or
+            one unpaired read, i.e. all records with the same query name, as
+            pysam AlignedSegments. Modified in place.
+    Returns:
+        number of reads (R1 or R2) that had an alignment promoted.
+
+    Not changed: MAPQ (stays 0 on a promoted alignment) and the fields that
+    point to the other read of the pair (RNEXT/PNEXT), which still refer to
+    the filtered-out primary alignment.
+    """
+    # group the alignments by the read they belong to: 1 = R1, 2 = R2, 0 = unpaired
+    by_read = defaultdict(list)
+    for rec in records:
+        by_read[1 if rec.is_read1 else 2 if rec.is_read2 else 0].append(rec)
+
+    n_promoted = 0
+    for recs in by_read.values():
+        # supplementary alignments count as non-secondary downstream, so a read
+        # that has one is already counted
+        if any(not r.is_secondary for r in recs):
+            continue
+        best = max(recs, key=lambda r: r.get_tag("AS") if r.has_tag("AS") else 0)  # first on ties
+        best.is_secondary = False
+        if best.has_tag("tp"):
+            best.set_tag("tp", "P", value_type="A")
+        n_promoted += 1
+    return n_promoted
+
+
 def minimap2_f(
     reference: str, reads: list, cpus: str, sorted_outbf, mmk: str = "500M",
     mmp: str = "sr", minal: int = 100,
@@ -448,6 +492,22 @@ def minimap2_f(
             outbf = sorted_outbf.replace('.sorted.bam', '.bam')
             filtbam = pysam.AlignmentFile(outbf, "wb", template=ministream)
 
+            # minimap2 writes all alignments of a read pair together. Passing
+            # alignments are held until the whole pair has been seen, so that a
+            # read whose primary alignment was filtered out can be given a
+            # primary alignment again.
+            pending = []
+            pending_name = None
+            n_promoted = 0
+
+            def flush_pending():
+                nonlocal n_promoted
+                if pending:
+                    n_promoted += promote_orphan_secondaries(pending)
+                    for rec in pending:
+                        filtbam.write(rec)
+                    pending.clear()
+
             for record in ministream:
                 readLength: int = record.infer_read_length()
                 alignLength: int = record.query_alignment_length
@@ -469,9 +529,16 @@ def minimap2_f(
 
                 if alignLength >= minal and alignProp >= min_align_fraction and alignAcc >= min_align_identity:
 
-                    filtbam.write(record)
+                    if record.query_name != pending_name:
+                        flush_pending()
+                        pending_name = record.query_name
+                    pending.append(record)
+
+            flush_pending()  # last read pair
 
     filtbam.close()
+    logger.info(f"{n_promoted} reads (R1 or R2) had only secondary alignments after filtering; "
+                f"promoted the best alignment of each to primary ({sorted_outbf})")
 
     # make a sorted bam file
 

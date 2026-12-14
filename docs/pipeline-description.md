@@ -4,7 +4,7 @@
 
 1)  (OPTIONAL) Reads are filtered for quality and length, adapters are removed, then reads mapping to human genome or phiX spike in are removed. Must set flags `-q True -f True`.
 
-2)  Filtered reads are aligned to a dereplicated database of human, animal, and plant virus genomes/segments. (read alignment default thresholds: \>= 80% ANI, \>= 100 nt aligned, and \>= 90% read coverage; see `--min-align-identity`, `--min-align-length`, and `--min-align-fraction`)
+2)  Filtered reads are aligned to a dereplicated database of human, animal, and plant virus genomes/segments. (read alignment default thresholds: \>= 80% ANI, \>= 100 nt aligned, and \>= 90% read coverage; see `--min-align-identity`, `--min-align-length`, and `--min-align-fraction`) Alignments are filtered one at a time; if a read's primary alignment fails the filters but a secondary alignment passes, the best passing alignment is promoted to primary so the read is still counted in the final outputs.
 
 3)  Candidate reference genomes are dereplicated. First, a network of references (binned at the assembly level) sharing \>= 33% of reads aligned (of the reference with fewer aligned reads; see `--read-share-threshold`) is generated. Then, local maxima references are determined by total reads aligned. Read ANI is calculated to break ties if two references have identical count of reads aligned. These references are carried forward for final quantification.
 
