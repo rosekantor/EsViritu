@@ -13,6 +13,7 @@ import numpy as np
 import statistics
 from typing import Dict, Tuple
 from collections import defaultdict, Counter
+from array import array
 import argparse
 
 import yaml
@@ -1545,8 +1546,196 @@ def bam_to_paired_fastq(bam_path, fastq_path) -> list:
         raise
     return [fastq_path]
 
+## reads that aligned in the initial mapping but are not in the final mapping
+DROPPED_RANK_CHOICES = ("genus", "species")
+_RANK_PREFIX = {"kingdom": "k__", "phylum": "p__", "tclass": "c__",
+                "order": "o__", "family": "f__", "genus": "g__", "species": "s__"}
+
+
+def _dropped_ranks(rank: str) -> list:
+    """Ranks from kingdom down to `rank` (genus or species)."""
+    if rank not in DROPPED_RANK_CHOICES:
+        raise ValueError(f"dropped read rank must be one of {DROPPED_RANK_CHOICES}, got {rank!r}")
+    return TAX_RANKS[:TAX_RANKS.index(rank) + 1]
+
+
+def _shared_lineage(lineages: list, ranks: list) -> tuple:
+    """
+    Lineage shared by all of the given lineages, down to the last rank in `ranks`.
+
+    Ranks are kept while every lineage agrees. At the first rank where they
+    disagree (or where a name is missing) and at every rank below it, the name
+    becomes "<prefix>unclassified_<last shared taxon>", the same naming
+    tax_profile() uses for classifications that fall below a cutoff.
+
+    Args:
+        lineages: list of tuples of rank names, ordered as `ranks`.
+        ranks: list of rank names, from kingdom down.
+    Returns:
+        tuple of rank names, ordered as `ranks`.
+    """
+    out = []
+    for i, rank in enumerate(ranks):
+        names = {lin[i] for lin in lineages}
+        if len(names) == 1 and next(iter(names)):
+            out.append(next(iter(names)))
+            continue
+        parent = re.sub(r"^[a-z]__", "", out[-1]) if out else "Viruses"
+        parent = re.sub(r"^unclassified_", "", parent)
+        out.extend(f"{_RANK_PREFIX[r]}unclassified_{parent}" for r in ranks[i:])
+        break
+    return tuple(out)
+
+
+def dropped_read_counts(initial_bam: str, final_bam: str, vir_meta_df: pl.DataFrame,
+                        rank: str = "genus") -> pl.DataFrame:
+    """
+    Count reads that aligned in the initial mapping but were not counted in the
+    final mapping, by taxonomy at genus or species level.
+
+    A read (R1 or R2, counted separately, as in the coverM-like table's
+    read_count) is "dropped" if it has an alignment in the initial BAM but no
+    non-secondary alignment in the final BAM. This happens when the reference
+    a read aligned to was merged into another reference during clustering
+    and the read does not align to the reference that was kept.
+
+    Taxonomy comes from the initial alignments, using the database lineage of
+    each read's best alignments (highest AS, ties included). If the tied
+    alignments disagree below some rank, the read is assigned to the lowest
+    rank they share. Reads are never assigned below `rank`, and no identity
+    cutoff is applied beyond the minimap2_f filters. Species-level assignment
+    rests on single read alignments (>= 80% identity by default), so it is
+    less reliable than the genus level.
+
+    Reads are matched between the BAMs through a 64-bit hash of (read name,
+    R1/R2). A collision (about 1e-5 chance for 20 million reads) would make one
+    read count as present in the final BAM.
+
+    Args:
+        initial_bam: path to the initial filtered BAM
+        final_bam: path to the final (third) filtered BAM
+        vir_meta_df: database metadata (Accession and rank columns)
+        rank: "genus" (default) or "species", the lowest rank reads are assigned to
+    Returns:
+        pl.DataFrame with the ranks kingdom ... `rank` and dropped_read_count
+    """
+
+    ranks = _dropped_ranks(rank)
+    schema = {**{r: pl.Utf8 for r in ranks}, "dropped_read_count": pl.Int64}
+
+    # accession -> lineage id (kingdom ... `rank`)
+    lineages, lin_index, lineage_of = [], {}, {}
+    for row in vir_meta_df.select(["Accession"] + ranks).iter_rows():
+        lin = tuple(v if v else "" for v in row[1:])
+        if lin not in lin_index:
+            lin_index[lin] = len(lineages)
+            lineages.append(lin)
+        lineage_of[row[0]] = lin_index[lin]
+
+    def read_key(rec):
+        return hash((rec.query_name, 1 if rec.is_read1 else 2 if rec.is_read2 else 0))
+
+    # reads counted in the final mapping (same rule as the coverM-like table)
+    final_keys = array("q")
+    with pysam.AlignmentFile(final_bam, "rb") as bam:
+        for rec in bam.fetch(until_eof=True):
+            if not rec.is_unmapped and not rec.is_secondary:
+                final_keys.append(read_key(rec))
+
+    # alignments of the initial mapping (supplementary alignments are partial hits)
+    keys, scores, lins = array("q"), array("q"), array("q")
+    with pysam.AlignmentFile(initial_bam, "rb") as bam:
+        for rec in bam.fetch(until_eof=True):
+            if rec.is_unmapped or rec.is_supplementary:
+                continue
+            lin = lineage_of.get(rec.reference_name)
+            if lin is None:
+                continue
+            keys.append(read_key(rec))
+            scores.append(rec.get_tag("AS") if rec.has_tag("AS") else 0)
+            lins.append(lin)
+
+    init_df = pl.DataFrame({
+        "key": np.frombuffer(keys, dtype=np.int64),
+        "score": np.frombuffer(scores, dtype=np.int64),
+        "lin": np.frombuffer(lins, dtype=np.int64),
+    })
+    final_set = pl.Series("key", np.frombuffer(final_keys, dtype=np.int64))
+    dropped = init_df.filter(~pl.col("key").is_in(final_set))
+    if dropped.is_empty():
+        logger.info("no reads aligned in the initial mapping are missing from the final mapping")
+        return pl.DataFrame(schema=schema)
+
+    # best-scoring alignments of each dropped read, then the set of their lineages
+    best = dropped.filter(pl.col("score") == pl.col("score").max().over("key")).select(["key", "lin"]).unique()
+    lin_sets = Counter(
+        tuple(sorted(lins_of_read))
+        for lins_of_read in best.group_by("key").agg(pl.col("lin")).get_column("lin").to_list()
+    )
+    counts = Counter()
+    for lin_set, n_reads in lin_sets.items():
+        counts[_shared_lineage([lineages[i] for i in lin_set], ranks)] += n_reads
+
+    out = pl.DataFrame(
+        [dict(zip(ranks, lin), dropped_read_count=n) for lin, n in counts.items()],
+        schema=schema
+    ).sort(ranks)
+    logger.info(f"{out['dropped_read_count'].sum()} reads aligned in the initial mapping but not in the "
+                f"final mapping; assigned to {out.height} {rank}-level taxa")
+    return out
+
+
+def _add_dropped_read_counts(tax_df: pl.DataFrame, dropped_df: pl.DataFrame) -> pl.DataFrame:
+    """
+    Add a dropped_read_count column to the taxonomic profile.
+
+    Dropped reads are known down to the rank of `dropped_df` (genus or species),
+    never to subspecies. The ranks below that are filled with the labels
+    tax_profile() already gives to assemblies below the identity cutoffs:
+    for genus-level counts, species "s__unclassified_<genus>" and subspecies
+    "t__unclassified_<genus>"; for species-level counts, subspecies
+    "t__unclassified_<species>". If that row exists, it gets the count in its
+    own column; otherwise a row is added with read_count 0.
+    read_count, RPKMF and the identity columns never include dropped reads.
+    """
+    keys = ["sample_ID", "filtered_reads_in_sample"] + TAX_RANKS
+    if tax_df.is_empty() or dropped_df.is_empty():
+        return tax_df.with_columns(pl.lit(0, dtype=pl.Int64).alias("dropped_read_count"))
+
+    drop_rows = dropped_df.with_columns(
+        pl.lit(tax_df["sample_ID"][0]).alias("sample_ID"),
+        pl.lit(tax_df["filtered_reads_in_sample"][0]).cast(tax_df.schema["filtered_reads_in_sample"])
+          .alias("filtered_reads_in_sample"),
+    )
+    if "species" not in drop_rows.columns:
+        drop_rows = drop_rows.with_columns(
+            (pl.lit("s__unclassified_") +
+             pl.col("genus").str.replace("^g__", "").str.replace("^unclassified_", "")).alias("species")
+        )
+    drop_rows = drop_rows.with_columns(
+        (pl.lit("t__unclassified_") +
+         pl.col("species").str.replace("^s__", "").str.replace("^unclassified_", "")).alias("subspecies")
+    ).select(keys + ["dropped_read_count"])
+
+    # rows that already exist get the count
+    with_counts = tax_df.join(drop_rows, on=keys, how="left").with_columns(
+        pl.col("dropped_read_count").fill_null(0)
+    )
+    # taxa seen only among dropped reads get a new row
+    new_rows = drop_rows.join(tax_df.select(keys), on=keys, how="anti").with_columns(
+        pl.lit(0).cast(tax_df.schema["read_count"]).alias("read_count"),
+        pl.lit(0.0).alias("RPKMF"),
+        pl.lit(None, dtype=pl.Float64).alias("avg_read_identity"),
+        pl.lit(None, dtype=pl.Float64).alias("consensus_ref_identity"),
+        pl.lit("").alias("assembly_list"),
+    ).select(with_counts.columns)
+
+    return pl.concat([with_counts, new_rows]).sort(["family", "genus", "species", "subspecies"])
+
+
 ## make subspecies tax profile
-def tax_profile(assem_df: pl.DataFrame, sp_cutoff: float = 0.90, subsp_cutoff: float = 0.95) -> pl.DataFrame:
+def tax_profile(assem_df: pl.DataFrame, sp_cutoff: float = 0.90, subsp_cutoff: float = 0.95,
+                dropped_df: pl.DataFrame = None) -> pl.DataFrame:
     """
     Create taxonomic profile with cutoffs at both subspecies and species levels from assembly dataframe.
 
@@ -1566,6 +1755,9 @@ def tax_profile(assem_df: pl.DataFrame, sp_cutoff: float = 0.90, subsp_cutoff: f
         assem_df: pl.DataFrame, Assembly dataframe from assembly_table_maker (second return value)
         sp_cutoff: float, ANI cutoff for species-level classification (default 0.90)
         subsp_cutoff: float, ANI cutoff for subspecies-level classification (default 0.95)
+        dropped_df: pl.DataFrame, genus-level counts of reads that aligned in the
+            initial mapping but are not in the final mapping (from dropped_read_counts).
+            If given, a dropped_read_count column is added; read_count is not changed.
 
     Returns:
         pl.DataFrame: tax_df DataFrame
@@ -1611,6 +1803,9 @@ def tax_profile(assem_df: pl.DataFrame, sp_cutoff: float = 0.90, subsp_cutoff: f
     ).with_columns(
         pl.col("assembly_list").list.join(",")
     )
+
+    if dropped_df is not None:
+        tax_df = _add_dropped_read_counts(tax_df, dropped_df)
 
     return tax_df
 

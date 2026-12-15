@@ -158,6 +158,14 @@ def esviritu():
             during dereplication. The fraction is of the reference with fewer aligned reads."
         )
     optional_args.add_argument(
+        "--dropped-read-rank",
+        dest="DROPPED_RANK", type=str.lower, choices=esvf.DROPPED_RANK_CHOICES, default="genus",
+        help=f"Default: genus -- taxonomic rank at which reads that aligned in the initial mapping but not \
+            in the final mapping (dropped reads) are counted in the dropped_read_count column of the \
+            tax_profile table. Reads are never assigned below this rank. species is less reliable than \
+            genus because it rests on single read alignments."
+        )
+    optional_args.add_argument(
         "--dedup",
         dest="DEDUP", type=esvf.str2bool, default=False,
         help='True or False. Remove PCR duplicates during fastp preprocessing? \
@@ -667,11 +675,28 @@ def esviritu():
     )
     logger.info(f"summary table (per assembly): {assem_of}")
 
+    # reads that aligned in the initial mapping but not in the final mapping, counted at genus level
+    dropped_counts_fn = timed_function(logger=logger)(esvf.dropped_read_counts)
+    dropped_df = dropped_counts_fn(
+        initial_map_bam,
+        third_map_bam,
+        vir_meta_df,
+        str(args.DROPPED_RANK)
+    )
+    dropped_df.write_csv(
+        file = os.path.join(
+            args.TEMP_DIR,
+            f"{str(args.SAMPLE)}.dropped_read_counts.tsv"
+        ),
+        separator = "\t"
+    )
+
     tax_fn = timed_function(logger=logger)(esvf.tax_profile)
     tax_df = tax_fn(
         assem_out_df,
         float(args.spthresh),
-        float(args.subspthresh)
+        float(args.subspthresh),
+        dropped_df
     )
 
     tax_of = os.path.join(

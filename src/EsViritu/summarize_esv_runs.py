@@ -43,12 +43,21 @@ def summarize_esv_runs():
         if pattern == "*.tax_profile.tsv":
             spthresh_list = []
             subsp_thresh_list = []
+            dropped_rank_list = []
             yaml_paths = glob.glob(os.path.join(args.directory, "*_esviritu.params.yaml"))
             for yaml_file_path in yaml_paths:
                 with open(yaml_file_path, 'r') as yaml_file:
                     data = yaml.safe_load(yaml_file)
                     spthresh_list.append(data["spthresh"])
                     subsp_thresh_list.append(data["subspthresh"])
+                    # absent from runs made before dropped read counts existed
+                    if data.get("DROPPED_RANK") is not None:
+                        dropped_rank_list.append(data["DROPPED_RANK"])
+
+            if len(set(dropped_rank_list)) > 1:
+                print("ERROR: disparate dropped read ranks (--dropped-read-rank) detected in tax_profile tables, not combining.")
+                print(f"values detected {set(dropped_rank_list)}")
+                continue
 
             if len(set(spthresh_list)) > 1:
                 print("ERROR: disparate species-level thresholds detected in tax_profile tables, not combining.")

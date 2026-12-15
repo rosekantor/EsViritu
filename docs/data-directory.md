@@ -33,6 +33,9 @@ Location: `<OUTPUT_DIR>/`
     * Taxonomy may be reassigned via a consensus-to-reference alignment Lowest Common Ancestor; rows
       where this occurred are flagged with `adj_taxonomy`.
 
+    * Includes a `dropped_read_count` column: reads that aligned in the initial mapping but not in the final
+      mapping, counted at genus level (default) or species level (`--dropped-read-rank`).
+
     * See `--species-threshold` (default 0.90)
 
     * See `--subspecies-threshold` (default 0.95)
@@ -135,3 +138,19 @@ Location: `<OUTPUT_DIR>/`
 | avg_read_identity | float | Mean read identity across assemblies in this taxon. |
 | consensus_ref_identity | float | Mean consensus-to-reference identity across assemblies in this taxon. Used (when available) in place of `avg_read_identity` for the species/subspecies cutoffs. |
 | assembly_list | string | Comma-separated list of assemblies contributing to this row. |
+| dropped_read_count | int | Reads (R1 and R2 counted separately, as in `read_count`) that aligned in the initial mapping but not in the final mapping, e.g. because the reference they aligned to was merged into another reference during clustering. Counted at genus level by default, or species level with `--dropped-read-rank species` (see below). Not included in `read_count`, `RPKMF` or the identity columns. |
+
+Dropped reads are assigned the taxon of their best initial alignment(s) (highest alignment score, ties included),
+using the database lineage, at the rank set by `--dropped-read-rank` (`genus` by default, or `species`). If tied
+alignments disagree at that rank, the read is assigned to the lowest rank they share, with lower ranks named
+`unclassified_<shared taxon>`. No identity cutoff is applied beyond the read alignment filters, so species-level
+counts rest on single read alignments and are less reliable than genus-level counts.
+
+Ranks below the counting rank are filled with the labels used for assemblies below the identity cutoffs. Genus-level
+counts are placed on the row with species `s__unclassified_<genus>` and subspecies `t__unclassified_<genus>`;
+species-level counts are placed on the row with the species and subspecies `t__unclassified_<species>`. These rows
+can also hold assemblies that fell below the identity cutoffs, so use `dropped_read_count` and `read_count`
+separately. If a taxon has dropped reads but no detected genome, a row is added with `read_count` 0 and an empty
+`assembly_list`. The counts are also written to `<SAMPLE>.dropped_read_counts.tsv` in the temporary directory
+(kept with `--keep True`). Tables made with different `--dropped-read-rank` values are not combined by
+`summarize_esv_runs`.
