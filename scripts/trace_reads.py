@@ -12,12 +12,18 @@ plus the EsViritu database metadata TSV (Accession, Assembly, taxonomy ranks).
 
 The unit of analysis is the ASSEMBLY (what EsViritu clusters), not the accession.
 
-Per read (query name; a read pair is one read) we record the assemblies hit at
-each stage and the "best" assembly: the assembly holding the primary
-alignment(s), scored by summed alignment score (AS). Ties are kept as a set, so
-minimap2's arbitrary choice among tied hits is not reported as a reassignment.
-For a pair whose mates have primary alignments in different assemblies, each
-assembly is scored by its own mate's AS, so the higher-scoring mate decides.
+The unit of counting is the READ PAIR, identified by its query name (R1 and R2
+share one name). All counts in the outputs, including the columns named
+"read" and "n_reads", are read pairs, not individual reads (R1 or R2), so they
+are not comparable to EsViritu's read_count, which counts R1 and R2 separately.
+A read pair is dropped only if neither R1 nor R2 is in the final BAM.
+
+Per read pair we record the assemblies hit at each stage and the "best"
+assembly: the assembly holding the primary alignment(s), scored by summed
+alignment score (AS). Ties are kept as a set, so minimap2's arbitrary choice
+among tied hits is not reported as a reassignment. If R1 and R2 of a pair have
+primary alignments in different assemblies, each assembly is scored by the AS of
+its own read, so the higher-scoring read decides.
 
 Pipeline stages, and the file each one leaves:
     initial BAM  : reads mapped to the full database
@@ -76,7 +82,7 @@ def stream_bam(bam, samtools, contig_to_asm, asm_idx, asm_names):
     proc = subprocess.Popen([samtools, "view", "-F", "4", bam],
                             stdout=subprocess.PIPE, text=True, bufsize=1 << 20)
 
-    # per-read accumulators, reset whenever the query name changes
+    # per-read-pair accumulators, reset whenever the query name changes
     cur = None                   # name of the read being accumulated
     prim = defaultdict(int)      # assembly -> summed AS over primary records
     anyscore = defaultdict(int)  # assembly -> max AS over any record (fallback)

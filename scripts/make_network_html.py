@@ -136,7 +136,7 @@ def build_split(tracedir, sample, rank):
         graphs[tx] = dict(
             nodes=nd.to_dict("records"),
             edges=ed[["source", "target", "edge_type", "n_reads", "weight", "detail"]].to_dict("records"),
-            desc=f"All {n_real} assemblies in {rank} {tx} with at least one read in the initial or final mapping, "
+            desc=f"All {n_real} assemblies in {rank} {tx} with at least one read pair in the initial or final mapping, "
                  f"with every collapse, read flow and read-sharing edge at or above the clustering threshold.")
         counts[tx] = n_real
     order = sorted(graphs, key=lambda k: -counts[k])
